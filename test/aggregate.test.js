@@ -75,3 +75,42 @@ test("buildStats не делит на ноль на пустой выборке"
   assert.equal(stats.conversion, 0);
   assert.equal(stats.avgDeal, 0);
 });
+
+test("buildStats выносит неклассифицированные сделки отдельно, а не в «В работе»", () => {
+  const stages = [
+    { id: "NEW", name: "Новая", semantic: "process" },
+    { id: "WON", name: "Успешна", semantic: "won" },
+  ];
+  const aggregate = normalizeAggregate({
+    groups: [
+      { stageId: "NEW", count: 4, aggregates: { amount: { sum: 400 } } },
+      { stageId: "WON", count: 2, aggregates: { amount: { sum: 900 } } },
+      { stageId: "ГАЛАКТИКА", count: 5, aggregates: { amount: { sum: 50 } } },
+    ],
+    meta: { truncated: false },
+  });
+  const stats = buildStats(aggregate, stages);
+  assert.equal(stats.unknown.deals, 5);
+  assert.equal(stats.unknown.amount, 50);
+  assert.equal(stats.open.deals, 4);
+  assert.equal(stats.open.amount, 400);
+  assert.equal(stats.partial.stages, true);
+  assert.equal(stats.partial.any, true);
+});
+
+test("buildStats помечает частичную агрегацию и неполный справочник", () => {
+  const truncated = buildStats(
+    normalizeAggregate({ groups: [{ stageId: "NEW", count: 3 }], meta: { truncated: true, recordsProcessed: 3 } }),
+    [{ id: "NEW", name: "Новая", semantic: "process" }],
+  );
+  assert.equal(truncated.partial.aggregate, true);
+  assert.equal(truncated.partial.any, true);
+
+  const noDictionary = buildStats(
+    normalizeAggregate({ groups: [{ stageId: "NEW", count: 1 }], meta: {} }),
+    [],
+    { stagesPartial: true },
+  );
+  assert.equal(noDictionary.partial.stages, true);
+  assert.equal(noDictionary.unknown.deals, 1);
+});

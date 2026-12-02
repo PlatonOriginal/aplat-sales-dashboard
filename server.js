@@ -244,6 +244,7 @@ app.get("/api/recent", rateLimit, requireSession, async (req, res) => {
   const categoryId = resolveCategoryId(req.query.categoryId);
   const responsibleId = resolveResponsibleId(req.query.responsibleId);
   const limit = Math.min(Math.max(Number(req.query.limit) || RECENT_LIMIT_DEFAULT, 1), RECENT_LIMIT_MAX);
+  const requestedCurrency = resolveCurrencyCode(req.query.currency);
 
   try {
     const [funnels, users, currency] = await Promise.all([
@@ -263,15 +264,17 @@ app.get("/api/recent", rateLimit, requireSession, async (req, res) => {
     const filter = { ...(periodFilter(period) || {}) };
     if (categoryId !== null) filter.categoryId = categoryId;
     if (responsibleId !== null) filter.assignedById = responsibleId;
+    const activeCurrency = requestedCurrency || currency.value?.base || null;
+    if (activeCurrency) filter.currencyId = activeCurrency;
 
-    const key = `${req.cacheKey}:recent:${period.from || ""}:${period.to || ""}:${categoryId ?? "all"}:${responsibleId ?? "all"}:${limit}`;
+    const key = `${req.cacheKey}:recent:${period.from || ""}:${period.to || ""}:${categoryId ?? "all"}:${responsibleId ?? "all"}:${activeCurrency ?? "any"}:${limit}`;
     const cached = await recentCache.get(key, () =>
       fetchRecentDeals(req.session, { filter, limit }),
     );
     const deals = mapDealRows(cached.value?.rows, {
       stageNames,
       userNames,
-      fallbackCurrency: currency.value?.base || null,
+      fallbackCurrency: activeCurrency,
     });
 
     res.setHeader("Cache-Control", "no-store");
@@ -286,6 +289,7 @@ app.get("/api/recent", rateLimit, requireSession, async (req, res) => {
       },
     });
   } catch (err) {
+    purgeOnDenial(err, req.cacheKey, req.session);
     jsonError(res, err);
   }
 });
@@ -302,6 +306,25 @@ function resolveResponsibleId(raw) {
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
+function resolveCurrencyCode(raw) {
+  if (typeof raw !== "string") return null;
+  const code = raw.trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(code) && code !== "ALL" ? code : null;
+}
+
+// Подтверждённый отказ (401/403) означает, что хранить прежние данные нельзя:
+// чистим все кэши этого сотрудника и снимаем подтверждение сессии.
+function purgeOnDenial(err, tokenKey, session) {
+  if (!["denied", "no_portal_access", "access_denied", "forbidden", "session_invalid", "no_session"].includes(err?.kind)) {
+    return;
+  }
+  for (const cache of [funnelsCache, statsCache, recentCache, durationCache, usersCache, currencyCache]) {
+    cache.dropPrefix(tokenKey);
+  }
+  forgetIdentity(session);
+  console.log(`[cache] purged after ${err.kind} (${err.code || err.status || "-"})`);
+}
+
 app.get("/api/stats", rateLimit, requireSession, async (req, res) => {
   let period;
   try {
@@ -312,6 +335,7 @@ app.get("/api/stats", rateLimit, requireSession, async (req, res) => {
   }
   const categoryId = resolveCategoryId(req.query.categoryId);
   const responsibleId = resolveResponsibleId(req.query.responsibleId);
+  const requestedCurrency = resolveCurrencyCode(req.query.currency);
 
   try {
     const funnels = await funnelsCache.get(`${req.cacheKey}:funnels`, () => fetchFunnelsWithStages(req.session));
@@ -322,13 +346,24 @@ app.get("/api/stats", rateLimit, requireSession, async (req, res) => {
       return;
     }
     const stages = funnel ? funnel.stages : funnelList.flatMap((f) => f.stages);
+    const stagesPartial = Boolean(funnel?.stagesError) || (categoryId === null && funnelList.some((f) => f.stagesError));
 
     const filter = { ...(periodFilter(period) || {}) };
     if (categoryId !== null) filter.categoryId = categoryId;
     if (responsibleId !== null) filter.assignedById = responsibleId;
 
+    // Валюта портала — отдельный кэшируемый запрос, не на каждом открытии.
+    const currency = await currencyCache.get(`${req.cacheKey}:currency`, async () =>
+      pickCurrency(await portalRequest("/currencies?limit=100", { session: req.session })),
+    );
+    const baseCurrency = currency.value?.base || null;
+    // Суммы по разным валютам складывать нельзя, поэтому агрегат всегда идёт
+    // по одной валюте: выбранной пользователем или базовой валюте портала.
+    const activeCurrency = requestedCurrency || baseCurrency;
+    if (activeCurrency) filter.currencyId = activeCurrency;
+
     // Ключ кэша включает все фильтры: иначе смена ответственного вернёт чужие цифры.
-    const key = `${req.cacheKey}:stats:${period.from || ""}:${period.to || ""}:${categoryId ?? "all"}:${responsibleId ?? "all"}`;
+    const key = `${req.cacheKey}:stats:${period.from || ""}:${period.to || ""}:${categoryId ?? "all"}:${responsibleId ?? "all"}:${activeCurrency ?? "any"}`;
     const cached = await statsCache.get(key, async () => {
       const raw = await portalRequest("/deals/aggregate", {
         method: "POST",
@@ -342,30 +377,19 @@ app.get("/api/stats", rateLimit, requireSession, async (req, res) => {
           ...(Object.keys(filter).length ? { filter } : {}),
         },
       });
-      // Диагностика формы ответа: имена полей и первая группа без персональных данных.
-      try {
-        const sample = Array.isArray(raw) ? raw[0] : raw?.groups?.[0] ?? raw;
-        console.log(`[aggregate] keys=${Object.keys(raw || {}).join(",")} sample=${JSON.stringify(sample).slice(0, 220)}`);
-      } catch {
-        /* диагностика не должна ломать запрос */
-      }
       return normalizeAggregate(raw);
     });
 
-    // Валюта портала — отдельный кэшируемый запрос, не на каждом открытии.
-    const currency = await currencyCache.get(`${req.cacheKey}:currency`, async () =>
-      pickCurrency(await portalRequest("/currencies?limit=100", { session: req.session })),
-    );
-    const baseCurrency = currency.value?.base || null;
-
-    // Средняя длительность: считаем по закрытым сделкам периода, не более 500 строк.
-    const durationKey = `${req.cacheKey}:dur:${period.from || ""}:${period.to || ""}:${responsibleId ?? "all"}`;
+    // Средняя длительность: только закрытые сделки периода, не более 500 строк.
+    // В ключ входит воронка и валюта — иначе смена фильтра вернёт чужое значение.
+    const durationKey = `${req.cacheKey}:dur:${period.from || ""}:${period.to || ""}:${categoryId ?? "all"}:${responsibleId ?? "all"}:${activeCurrency ?? "any"}`;
     const duration = await durationCache.get(durationKey, async () => {
+      const closedFilter = { ...filter, stageSemanticId: { $in: ["S", "F"] } };
       const body = {
         select: ["id", "createdAt", "closedAt"],
-        sort: { createdAt: "desc" },
+        order: { createdAt: "desc" },
         limit: 500,
-        ...(Object.keys(filter).length ? { filter } : {}),
+        filter: closedFilter,
       };
       const raw = await portalRequest("/deals/search", { method: "POST", session: req.session, body, raw: true });
       const rows = Array.isArray(raw?.data) ? raw.data : Array.isArray(raw) ? raw : [];
@@ -373,8 +397,8 @@ app.get("/api/stats", rateLimit, requireSession, async (req, res) => {
       return { ...result, truncated: Boolean(raw?.meta?.hasMore), limit: 500 };
     });
 
-    const stats = buildStats(cached.value, stages);
-    stats.currency = baseCurrency;
+    const stats = buildStats(cached.value, stages, { stagesPartial });
+    stats.currency = activeCurrency;
     stats.duration = {
       avgDays: duration.value?.avgDays ?? null,
       counted: duration.value?.counted ?? 0,
@@ -386,7 +410,12 @@ app.get("/api/stats", rateLimit, requireSession, async (req, res) => {
       funnel: funnel ? { id: funnel.id, name: funnel.name } : { id: "all", name: "Все воронки" },
       responsible: responsibleId,
       stats,
-      currency: { base: baseCurrency, multiple: Boolean(currency.value?.multiple) },
+      currency: {
+        base: baseCurrency,
+        active: activeCurrency,
+        multiple: Boolean(currency.value?.multiple),
+        list: (currency.value?.currencies || []).map((c) => ({ id: c.id, name: c.name, isBase: c.isBase })),
+      },
       meta: {
         updatedAt: new Date(cached.at).toISOString(),
         stale: cached.stale,
@@ -394,6 +423,7 @@ app.get("/api/stats", rateLimit, requireSession, async (req, res) => {
       },
     });
   } catch (err) {
+    purgeOnDenial(err, req.cacheKey, req.session);
     jsonError(res, err);
   }
 });
@@ -415,27 +445,12 @@ app.get("/api/funnels/:id/stages", rateLimit, requireSession, async (req, res) =
 const PUBLIC_DIR = path.join(__dirname, "public");
 const INDEX_FILE = path.join(PUBLIC_DIR, "index.html");
 
-function escapeForScript(value) {
-  // Значение — токен сессии: только безопасные символы, но экранируем на всякий случай.
-  return JSON.stringify(String(value)).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
-}
-
 // Страница приложения. Битрикс24 открывает встройку POST-запросом, поэтому
 // обрабатываем и POST, и GET: иначе в портале появляется «Ошибка при показе приложения».
+// Токен сотрудника в страницу не попадает: он остаётся на сервере, а каждый /api/*
+// получает его тем же заголовком X-Vibe-Authorization, который передаёт шлюз.
 async function serveAppPage(req, res) {
-  const session = sessionFromRequest(req);
-  const info = diagnostics(req);
-  console.log(`[req] ${JSON.stringify(info)}`);
-
-  if (session) {
-    // Второй канал на случай, если fetch не сможет отправить заголовок:
-    // та же сессия в HttpOnly-куке. SameSite=None нужен, потому что приложение
-    // живёт в iframe на домене портала (сторонний контекст).
-    res.setHeader(
-      "Set-Cookie",
-      `vibe_auth=${encodeURIComponent(session)}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=43200`,
-    );
-  }
+  console.log(`[req] ${JSON.stringify(diagnostics(req))}`);
 
   let html;
   try {
@@ -444,14 +459,6 @@ async function serveAppPage(req, res) {
     res.status(500).send("index.html not found");
     return;
   }
-
-  // Сессия уезжает в страницу, чтобы фронт мог прислать её на /api/* явным заголовком:
-  // шлюз передаёт её только на запрос самой страницы.
-  const nonce = req.cspNonce || "";
-  const injected = session
-    ? `<script nonce="${nonce}">window.__VIBE_AUTH__=${escapeForScript(session)};</script>`
-    : `<script nonce="${nonce}">window.__VIBE_AUTH__="";</script>`;
-  html = html.replace("<head>", `<head>\n    ${injected}`);
 
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");

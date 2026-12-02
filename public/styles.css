@@ -613,6 +613,19 @@ select:focus-visible,
   background: var(--lost);
 }
 
+.summary-unknown {
+  background: #eef1f6;
+}
+
+.summary-unknown .dot {
+  background: var(--ink-faint);
+}
+
+.select-wrap-sm select {
+  min-width: 92px;
+  max-width: 120px;
+}
+
 .duration {
   margin-top: 10px;
   padding: 9px 11px;

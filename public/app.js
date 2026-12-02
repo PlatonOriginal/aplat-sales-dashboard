@@ -6,6 +6,7 @@ const state = {
   to: "",
   categoryId: "all",
   responsibleId: "all",
+  currency: "",
   baseCurrency: null,
   multipleCurrencies: false,
   loading: false,
@@ -14,14 +15,6 @@ const state = {
 
 const el = (id) => document.getElementById(id);
 const numberFmt = new Intl.NumberFormat("ru-RU");
-
-// Сессию сотрудника шлюз присылает на запрос самой страницы; сервер вкладывает её
-// в window.__VIBE_AUTH__, и фронт отправляет её на каждый /api/* явным заголовком.
-const VIBE_AUTH = typeof window !== "undefined" ? window.__VIBE_AUTH__ || "" : "";
-
-function authHeaders(extra = {}) {
-  return VIBE_AUTH ? { ...extra, "X-Vibe-Authorization": VIBE_AUTH } : extra;
-}
 
 function fmtMoney(value, { compact = false } = {}) {
   return fmtMoneyWith(value, state.baseCurrency, { compact });
@@ -99,7 +92,7 @@ async function api(path, options = {}) {
   const res = await fetch(path, {
     cache: "no-store",
     ...options,
-    headers: authHeaders(options.headers || {}),
+    headers: options.headers || {},
   });
   let body = null;
   try {
@@ -191,6 +184,18 @@ function renderUsers(users) {
 function renderCurrency(currency) {
   state.baseCurrency = currency?.base || null;
   state.multipleCurrencies = Boolean(currency?.multiple);
+  const list = (currency?.list || []).filter((c) => /^[A-Z]{3}$/.test(String(c.id)));
+  const block = el("currencyBlock");
+  const select = el("currencySelect");
+  if (list.length > 1) {
+    const options = list.map((c) => ({ value: c.id, label: c.isBase ? `${c.id} · базовая` : c.id }));
+    fillSelect(select, options, state.currency || state.baseCurrency || options[0].value);
+    state.currency = select.value;
+    block.hidden = false;
+  } else {
+    block.hidden = true;
+    state.currency = state.baseCurrency || list[0]?.id || "";
+  }
 }
 
 function stageRow(stage, maxDeals) {
@@ -239,11 +244,8 @@ function renderStats(payload) {
     node.dataset.filled = "1";
   }
 
-  const currencyNote = state.baseCurrency
-    ? state.multipleCurrencies
-      ? ` · базовая валюта ${state.baseCurrency}`
-      : ` · ${state.baseCurrency}`
-    : "";
+  const activeCurrency = stats.currency || state.baseCurrency;
+  const currencyNote = activeCurrency ? ` · ${activeCurrency}` : "";
   el("kpiAmountHint").textContent = `${period.label}${currencyNote}`;
   el("kpiDealsHint").textContent = period.label;
   el("kpiAvgHint").textContent = `сумма / количество${currencyNote}`;
@@ -260,7 +262,7 @@ function renderStats(payload) {
   el("kpiDurationHint").textContent = durationHint;
 
   el("funnelCaption").textContent = funnel.name;
-  el("summaryCaption").textContent = state.multipleCurrencies && state.baseCurrency ? `в ${state.baseCurrency}` : "";
+  el("summaryCaption").textContent = state.multipleCurrencies && activeCurrency ? `в ${activeCurrency}` : "";
 
   const list = el("stageList");
   list.replaceChildren();
@@ -275,6 +277,13 @@ function renderStats(payload) {
   el("sumOpenDeals").textContent = `${numberFmt.format(stats.open.deals)} шт.`;
   el("sumOpenAmount").textContent = fmtMoney(stats.open.amount);
 
+  // Сделки, чью стадию не удалось классифицировать, показываем отдельно:
+  // иначе они молча попадали бы в «В работе».
+  const unknown = stats.unknown || { deals: 0, amount: 0 };
+  el("sumUnknownRow").hidden = unknown.deals === 0;
+  el("sumUnknownDeals").textContent = `${numberFmt.format(unknown.deals)} шт.`;
+  el("sumUnknownAmount").textContent = fmtMoney(unknown.amount);
+
   const durationBlock = el("durationBlock");
   durationBlock.hidden = stats.deals === 0;
   el("durationValue").textContent = fmtDays(stats.duration?.avgDays);
@@ -282,7 +291,20 @@ function renderStats(payload) {
     ? `${durationHint} · оценка по последним 500 сделкам периода`
     : durationHint;
 
-  el("truncatedNote").hidden = !stats.truncated;
+  // Неполные данные: помечаем зависимые показатели, а не выдаём их за полные.
+  const partial = stats.partial || {
+    any: Boolean(stats.truncated),
+    aggregate: Boolean(stats.truncated),
+    stages: false,
+  };
+  el("truncatedNote").hidden = !partial.any;
+  el("truncatedNote").textContent = partial.stages
+    ? "Справочник стадий получен не полностью: часть сделок не классифицирована и показана отдельной строкой. Показатели по стадиям могут быть неполными."
+    : "Период слишком широкий: портал посчитал только часть сделок. Сузьте период, чтобы цифры были точными.";
+  if (partial.aggregate) {
+    el("kpiAmountHint").textContent = `${period.label}${currencyNote} · по частичной выборке`;
+    el("kpiAvgHint").textContent = `сумма / количество${currencyNote} · по частичной выборке`;
+  }
 
   const updated = meta?.updatedAt ? new Date(meta.updatedAt) : null;
   el("updatedAt").textContent = updated
@@ -310,6 +332,7 @@ async function loadStats() {
   }
   if (state.categoryId !== "all") params.set("categoryId", state.categoryId);
   if (state.responsibleId !== "all") params.set("responsibleId", state.responsibleId);
+  if (state.currency) params.set("currency", state.currency);
   params.set("_", String(Date.now()));
 
   try {
@@ -320,6 +343,7 @@ async function loadStats() {
     renderStats(stats);
     if (recent && !recent.error) renderRecent(recent, stats.meta);
   } catch (err) {
+    clearData();
     setNotice(describeError(err), true);
     el("updatedAt").textContent = "Данные не получены";
     el("staleHint").textContent = "";
@@ -327,6 +351,26 @@ async function loadStats() {
     setLoading(false);
     if (state.pendingReload) loadStats();
   }
+}
+
+// После отказа в доступе прежние цифры показывать нельзя — очищаем экран.
+function clearData() {
+  for (const id of KPI_IDS) {
+    const node = el(id);
+    node.textContent = "—";
+    node.dataset.filled = "";
+  }
+  el("stageList").replaceChildren();
+  el("recentList").replaceChildren();
+  el("stageEmpty").hidden = true;
+  el("recentEmpty").hidden = true;
+  el("recentCaption").textContent = "";
+  for (const id of ["sumWonDeals", "sumWonAmount", "sumLostDeals", "sumLostAmount", "sumOpenDeals", "sumOpenAmount"]) {
+    el(id).textContent = "—";
+  }
+  el("durationBlock").hidden = true;
+  el("sumUnknownRow").hidden = true;
+  el("truncatedNote").hidden = true;
 }
 
 function renderRecent(payload, meta) {
@@ -442,6 +486,11 @@ function bindEvents() {
 
   el("responsibleSelect").addEventListener("change", (event) => {
     state.responsibleId = event.target.value;
+    loadStats();
+  });
+
+  el("currencySelect").addEventListener("change", (event) => {
+    state.currency = event.target.value;
     loadStats();
   });
 
