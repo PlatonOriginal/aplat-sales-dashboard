@@ -1,0 +1,14 @@
+{
+  "name": "sales-dashboard-bff",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "BFF-дашборд продаж Битрикс24",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
