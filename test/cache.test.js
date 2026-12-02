@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createCache } from "../lib/cache.js";
+import { createCache } from "../lib/cache-store.js";
 
 const denial = Object.assign(new Error("forbidden"), { status: 403, kind: "access_denied" });
 

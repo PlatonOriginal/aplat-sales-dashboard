@@ -10,7 +10,7 @@ import { resolveIdentity, sessionFromRequest, tokenHash } from "./lib/identity.j
 import { fetchFunnelsWithStages, fetchStages } from "./lib/funnels.js";
 import { resolvePeriod, periodFilter } from "./lib/period.js";
 import { normalizeAggregate, buildStats } from "./lib/stats.js";
-import { createCache } from "./lib/cache.js";
+import { createCache } from "./lib/cache-store.js";
 import { pickCurrency } from "./lib/money.js";
 import { averageDurationDays } from "./lib/duration.js";
 import { fetchUsers } from "./lib/users.js";
