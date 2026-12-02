@@ -101,8 +101,16 @@ async function api(path, options = {}) {
     body = null;
   }
   if (!res.ok) {
-    const error = new Error(body?.error || `Ошибка ${res.status}`);
-    error.kind = body?.kind || null;
+    // Ошибку может вернуть наш сервер ({error:"текст", kind}) или шлюз
+    // ({error:{code, message}}) — приводим оба вида к строке, чтобы в интерфейс
+    // не попадало «[object Object]».
+    const raw = body?.error;
+    const message =
+      typeof raw === "string"
+        ? raw
+        : raw?.message || raw?.code || body?.message || `Ошибка ${res.status}`;
+    const error = new Error(message);
+    error.kind = body?.kind || (typeof raw === "object" ? raw?.code : null) || null;
     error.status = res.status;
     throw error;
   }
@@ -110,8 +118,12 @@ async function api(path, options = {}) {
 }
 
 function describeError(err) {
-  if (err?.kind === "no_session" || err?.kind === "session_invalid") {
+  const kind = err?.kind || "";
+  if (kind === "no_session" || kind === "session_invalid" || kind === "BH_LOGIN_REQUIRED" || err?.status === 401) {
     return "Откройте приложение из меню Битрикс24 — сессия сотрудника не найдена или истекла.";
+  }
+  if (err?.status === 403) {
+    return "Недостаточно прав: у вашей учётной записи нет доступа к этим данным. Уточните права у администратора портала.";
   }
   return err?.message || "Не удалось получить данные";
 }
