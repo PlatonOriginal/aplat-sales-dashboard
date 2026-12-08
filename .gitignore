@@ -5,3 +5,5 @@ npm-debug.log*
 .opencode/
 *.zip
 repo.bundle
+opencode.jsonc
+.opencode/
